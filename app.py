@@ -2,9 +2,9 @@
 
 Detects whether the runtime is a local host machine or a cloud/container
 environment, collects rolling system and process telemetry via `psutil`,
-standardizes features with `StandardScaler`, flags multivariate anomalies using
-`IsolationForest`, attributes primary deviations via feature magnitudes, and
-renders an interactive Streamlit monitoring dashboard.
+standardizes features with `StandardScaler`, fits `IsolationForest` on
+baseline milestones to avoid refitting every poll tick, attributes primary
+deviations via standardized feature magnitudes, and renders a Streamlit UI.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ FEATURES: list[str] = [
 ]
 MAX_HISTORY: int = 300
 MIN_SAMPLES: int = 20
+RETRAIN_STEP: int = 10
 
 
 def detect_runtime_environment() -> tuple[str, bool]:
@@ -53,13 +54,15 @@ def detect_runtime_environment() -> tuple[str, bool]:
 
 
 def initialize_state() -> None:
-    """Initialize session state keys for telemetry history and cumulative I/O baselines."""
+    """Initialize session state keys for history, I/O baselines, and cached model."""
     if "history" not in st.session_state:
         st.session_state.history: list[dict[str, Any]] = []
     if "prev_net" not in st.session_state:
         st.session_state.prev_net = psutil.net_io_counters()
     if "prev_disk" not in st.session_state:
         st.session_state.prev_disk = psutil.disk_io_counters()
+    if "model_bundle" not in st.session_state:
+        st.session_state.model_bundle: dict[str, Any] | None = None
 
 
 def get_top_process() -> tuple[str, int]:
@@ -122,7 +125,7 @@ def collect_telemetry_snapshot() -> dict[str, Any]:
 
 
 def evaluate_anomalies(df: pd.DataFrame, contamination: float) -> pd.DataFrame:
-    """Fit StandardScaler and IsolationForest over telemetry history and attribute root cause."""
+    """Score telemetry using cached scaler/detector and retrain only at milestones."""
     scored = df.copy()
     if len(scored) < MIN_SAMPLES:
         scored["anomaly"] = 1
@@ -130,11 +133,30 @@ def evaluate_anomalies(df: pd.DataFrame, contamination: float) -> pd.DataFrame:
         scored["root_cause"] = "Warming up..."
         return scored
 
-    scaler = StandardScaler()
-    scaled_features = scaler.fit_transform(scored[FEATURES].to_numpy(dtype=float))
+    bundle: dict[str, Any] | None = st.session_state.get("model_bundle")
+    needs_fit = (
+        bundle is None
+        or bundle.get("contamination") != contamination
+        or (len(scored) - int(bundle.get("trained_count", 0))) >= RETRAIN_STEP
+    )
 
-    detector = IsolationForest(contamination=contamination, random_state=42)
-    scored["anomaly"] = detector.fit_predict(scaled_features)
+    if needs_fit:
+        scaler = StandardScaler()
+        scaled_features = scaler.fit_transform(scored[FEATURES].to_numpy(dtype=float))
+        detector = IsolationForest(contamination=contamination, random_state=42)
+        detector.fit(scaled_features)
+        st.session_state.model_bundle = {
+            "scaler": scaler,
+            "detector": detector,
+            "contamination": contamination,
+            "trained_count": len(scored),
+        }
+    else:
+        scaler = bundle["scaler"]
+        detector = bundle["detector"]
+        scaled_features = scaler.transform(scored[FEATURES].to_numpy(dtype=float))
+
+    scored["anomaly"] = detector.predict(scaled_features)
     scored["score"] = detector.decision_function(scaled_features)
 
     magnitude_df = pd.DataFrame(
@@ -183,6 +205,7 @@ def main() -> None:
 
     if st.sidebar.button("Reset Buffer"):
         st.session_state.history = []
+        st.session_state.model_bundle = None
         st.rerun()
 
     snapshot = collect_telemetry_snapshot()
