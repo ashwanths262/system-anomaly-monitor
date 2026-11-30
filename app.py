@@ -1,12 +1,15 @@
-"""System Resource & Process Anomaly Monitor.
+"""Real-time System Resource & Process Anomaly Monitor.
 
-Real-time host telemetry collector, unsupervised anomaly detector
-(StandardScaler + IsolationForest), feature-level root-cause attribution,
-and interactive process inspection/termination dashboard built with Streamlit.
+Detects whether the runtime is a local host machine or a cloud/container
+environment, collects rolling system and process telemetry via `psutil`,
+standardizes features with `StandardScaler`, flags multivariate anomalies using
+`IsolationForest`, attributes primary deviations via feature magnitudes, and
+renders an interactive Streamlit monitoring dashboard.
 """
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
@@ -28,8 +31,29 @@ MAX_HISTORY: int = 300
 MIN_SAMPLES: int = 20
 
 
-def init_session_state() -> None:
-    """Initialize rolling telemetry history and baseline I/O counters."""
+def detect_runtime_environment() -> tuple[str, bool]:
+    """Return runtime scope label and whether metrics come from a cloud/container."""
+    has_container_marker = os.path.exists("/.dockerenv") or os.path.exists(
+        "/run/.containerenv"
+    )
+    has_cloud_env = any(
+        bool(os.environ.get(var))
+        for var in (
+            "STREAMLIT_SHARING_MODE",
+            "STREAMLIT_SERVER_HEADLESS",
+            "DYNO",
+            "KUBERNETES_SERVICE_HOST",
+            "RENDER",
+            "RAILWAY_ENVIRONMENT",
+        )
+    )
+    if has_container_marker or has_cloud_env:
+        return "Cloud / Container Scope (container OS metrics)", True
+    return "Local Host Scope (host machine OS metrics)", False
+
+
+def initialize_state() -> None:
+    """Initialize session state keys for telemetry history and cumulative I/O baselines."""
     if "history" not in st.session_state:
         st.session_state.history: list[dict[str, Any]] = []
     if "prev_net" not in st.session_state:
@@ -39,31 +63,31 @@ def init_session_state() -> None:
 
 
 def get_top_process() -> tuple[str, int]:
-    """Identify the process with the highest combined CPU and memory share."""
-    candidates: list[dict[str, Any]] = []
+    """Return formatted name/PID and PID of the highest combined CPU and memory consumer."""
+    snapshots: list[dict[str, Any]] = []
     for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
         try:
             info = proc.info
             if info.get("pid") is not None:
-                candidates.append(info)
+                snapshots.append(info)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
 
-    if not candidates:
+    if not snapshots:
         return "Unavailable", 0
 
     top = max(
-        candidates,
+        snapshots,
         key=lambda item: float(item.get("cpu_percent") or 0.0)
         + float(item.get("memory_percent") or 0.0),
     )
-    proc_name = str(top.get("name") or "unknown")
-    proc_pid = int(top["pid"])
-    return f"{proc_name} (PID {proc_pid})", proc_pid
+    name = str(top.get("name") or "unknown")
+    pid = int(top["pid"])
+    return f"{name} (PID {pid})", pid
 
 
-def collect_snapshot() -> dict[str, Any]:
-    """Collect a single telemetry snapshot including delta disk and network I/O."""
+def collect_telemetry_snapshot() -> dict[str, Any]:
+    """Capture a single system telemetry observation with interval I/O deltas."""
     net_now = psutil.net_io_counters()
     disk_now = psutil.disk_io_counters()
 
@@ -97,62 +121,76 @@ def collect_snapshot() -> dict[str, Any]:
     }
 
 
-def detect_anomalies(df: pd.DataFrame, contamination: float) -> pd.DataFrame:
-    """Scale telemetry features, fit IsolationForest, and compute top Z-score cause."""
-    result = df.copy()
-    if len(result) < MIN_SAMPLES:
-        result["anomaly"] = 1
-        result["score"] = 0.0
-        result["root_cause"] = "Warming up..."
-        return result
+def evaluate_anomalies(df: pd.DataFrame, contamination: float) -> pd.DataFrame:
+    """Fit StandardScaler and IsolationForest over telemetry history and attribute root cause."""
+    scored = df.copy()
+    if len(scored) < MIN_SAMPLES:
+        scored["anomaly"] = 1
+        scored["score"] = 0.0
+        scored["root_cause"] = "Warming up..."
+        return scored
 
     scaler = StandardScaler()
-    scaled = scaler.fit_transform(result[FEATURES].to_numpy(dtype=float))
+    scaled_features = scaler.fit_transform(scored[FEATURES].to_numpy(dtype=float))
 
-    model = IsolationForest(contamination=contamination, random_state=42)
-    result["anomaly"] = model.fit_predict(scaled)
-    result["score"] = model.decision_function(scaled)
+    detector = IsolationForest(contamination=contamination, random_state=42)
+    scored["anomaly"] = detector.fit_predict(scaled_features)
+    scored["score"] = detector.decision_function(scaled_features)
 
-    abs_z = pd.DataFrame(np.abs(scaled), columns=FEATURES, index=result.index)
-    result["root_cause"] = abs_z.idxmax(axis=1)
-    return result
+    magnitude_df = pd.DataFrame(
+        np.abs(scaled_features),
+        columns=FEATURES,
+        index=scored.index,
+    )
+    scored["root_cause"] = magnitude_df.idxmax(axis=1)
+    return scored
 
 
 def main() -> None:
-    """Render the Streamlit dashboard and run the live monitoring loop."""
+    """Configure page layout, run telemetry/scoring cycle, and render dashboard views."""
     st.set_page_config(
         page_title="System Resource & Process Anomaly Monitor",
         layout="wide",
     )
     st.title("System Resource & Process Anomaly Monitor")
+
+    env_label, is_cloud = detect_runtime_environment()
     st.caption(
-        "Real-time OS telemetry, Isolation Forest anomaly detection, "
-        "root-cause metric attribution, and process control."
+        f"{env_label} | Unsupervised Isolation Forest anomaly detection, "
+        "feature deviation attribution, and process inspection."
     )
 
-    init_session_state()
+    if is_cloud:
+        st.info(
+            "Cloud/Container Mode: Displayed CPU, RAM, disk, network, and process metrics "
+            "reflect the cloud container environment rather than your personal computer. "
+            "Run locally with `python -m streamlit run app.py` to monitor your PC directly."
+        )
 
-    st.sidebar.header("Controls")
-    poll_sec = st.sidebar.slider("Poll Interval (sec)", min_value=1, max_value=5, value=2)
+    initialize_state()
+
+    st.sidebar.header("Configuration")
+    st.sidebar.caption(f"Environment: {env_label}")
+    poll_sec = st.sidebar.slider("Sampling Interval (sec)", min_value=1, max_value=5, value=2)
     contamination = st.sidebar.slider(
-        "Contamination (Expected Anomaly Share)",
+        "Contamination Rate",
         min_value=0.01,
         max_value=0.15,
         value=0.05,
         step=0.01,
     )
-    running = st.sidebar.toggle("Live Monitoring", value=True)
+    live_monitoring = st.sidebar.toggle("Live Monitoring", value=True)
 
-    if st.sidebar.button("Clear History"):
+    if st.sidebar.button("Reset Buffer"):
         st.session_state.history = []
         st.rerun()
 
-    snapshot = collect_snapshot()
+    snapshot = collect_telemetry_snapshot()
     st.session_state.history.append(snapshot)
     st.session_state.history = st.session_state.history[-MAX_HISTORY:]
 
     raw_df = pd.DataFrame(st.session_state.history)
-    df = detect_anomalies(raw_df, contamination=contamination)
+    df = evaluate_anomalies(raw_df, contamination=contamination)
     latest = df.iloc[-1]
 
     if len(df) < MIN_SAMPLES:
@@ -162,33 +200,33 @@ def main() -> None:
     else:
         status = "NORMAL"
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("CPU Usage", f"{latest['cpu_pct']:.1f}%")
-    k2.metric("RAM Usage", f"{latest['ram_pct']:.1f}%")
-    k3.metric("Disk Write Delta", f"{latest['disk_write_kb']:.1f} KB")
-    k4.metric("Status", status, f"{len(df)}/{MIN_SAMPLES} baseline samples")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("CPU Utilization", f"{latest['cpu_pct']:.1f}%")
+    col2.metric("Memory Utilization", f"{latest['ram_pct']:.1f}%")
+    col3.metric("Disk Write Delta", f"{latest['disk_write_kb']:.1f} KB")
+    col4.metric("Monitor Status", status, f"{len(df)}/{MIN_SAMPLES} baseline samples")
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("CPU & RAM Utilization (%)")
+    chart_left, chart_right = st.columns(2)
+    with chart_left:
+        st.subheader("CPU & Memory Utilization (%)")
         st.line_chart(df.set_index("timestamp")[["cpu_pct", "ram_pct"]])
-    with c2:
+    with chart_right:
         st.subheader("Anomaly Score (Lower = More Anomalous)")
         st.line_chart(df.set_index("timestamp")[["score"]])
 
-    st.subheader("Detected Anomalies & Suspect Processes")
+    st.subheader("Anomaly Event Log")
     anomalies = df[df["anomaly"] == -1].iloc[::-1]
 
     if len(df) < MIN_SAMPLES:
         remaining = MIN_SAMPLES - len(df)
         st.info(
-            f"Collecting baseline snapshots: {remaining} remaining "
-            f"(~{remaining * poll_sec}s at current poll interval)."
+            f"Collecting baseline samples: {remaining} remaining "
+            f"(~{remaining * poll_sec}s at current interval)."
         )
     elif anomalies.empty:
-        st.success("No anomalies detected in the current rolling window.")
+        st.success("No anomalous telemetry snapshots detected in the current window.")
     else:
-        cols = [
+        visible_columns = [
             "timestamp",
             "cpu_pct",
             "ram_pct",
@@ -198,7 +236,7 @@ def main() -> None:
             "root_cause",
             "top_process",
         ]
-        st.dataframe(anomalies[cols], use_container_width=True)
+        st.dataframe(anomalies[visible_columns], use_container_width=True)
 
         suspect_pid = int(anomalies.iloc[0]["top_pid"])
         suspect_label = str(anomalies.iloc[0]["top_process"])
@@ -209,7 +247,7 @@ def main() -> None:
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess) as exc:
                 st.error(f"Could not terminate PID {suspect_pid}: {exc}")
 
-    if running:
+    if live_monitoring:
         time.sleep(poll_sec)
         st.rerun()
 
