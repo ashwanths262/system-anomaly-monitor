@@ -1,18 +1,31 @@
 # System Resource & Process Anomaly Monitor
 
-A real-time host telemetry and unsupervised anomaly detection dashboard built with **Python**, **Streamlit**, **psutil**, **Pandas**, **NumPy**, and **scikit-learn**.
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-1.38%2B-FF4B4B.svg)](https://streamlit.io/)
+[![scikit-learn](https://img.shields.io/badge/scikit--learn-IsolationForest-F7931E.svg)](https://scikit-learn.org/)
 
-## Problem & Motivation
-Standard OS task managers show instantaneous resource usage and require manual scanning to spot abnormal behavior. This tool continuously tracks system and process telemetry, learns a baseline over a rolling observation window using **Isolation Forest**, attributes anomalies to the most deviated feature, and highlights the highest-resource process for operator review.
+A real-time host telemetry and unsupervised anomaly detection dashboard for monitoring system resource utilization and high-impact processes using **Python**, **Streamlit**, **psutil**, **NumPy**, **Pandas**, and **scikit-learn**.
 
-## Architecture & Pipeline
-1. **Telemetry Collector (`psutil`):** Samples CPU percentage, RAM percentage, incremental disk write volume (`KB`), incremental outbound network volume (`KB`), process count, and highest combined CPU/RAM process (`name` + `PID`) into a rolling session buffer (`MAX_HISTORY = 300`).
-2. **Feature Normalization (`StandardScaler`):** Standardizes telemetry features so high-magnitude byte counters do not dominate percentage metrics.
-3. **Anomaly Scoring (`IsolationForest`):** Once `MIN_SAMPLES` (`20`) baseline snapshots are gathered, fits an Isolation Forest model using the configured `contamination` rate to flag anomalies (`-1`) and compute continuous anomaly scores.
-4. **Root-Cause & Process Attribution:** Uses absolute standardized feature values (`|z|`) to report the primary deviating metric (`root_cause`) alongside the top active process (`top_process`) at that snapshot.
-5. **Interactive Dashboard (`Streamlit`):** Displays live KPIs, time-series charts, a reverse-chronological anomaly log, real-time parameter controls, and safe process termination (`psutil.Process.terminate()`).
+---
 
-## Setup & Run (Windows PowerShell / Linux)
-```bash
-python -m pip install -r requirements.txt
-python -m streamlit run app.py
+## Problem Statement
+Standard operating system task managers present instantaneous snapshots and rely on manual inspection or rigid static thresholds. Static thresholds frequently miss multi-metric shifts or gradual resource drift, while manual monitoring does not scale during active workloads. This application continuously collects host telemetry, learns a rolling baseline without labeled data, flags anomalous snapshots, attributes deviations to the highest-variance feature, and identifies the top resource-consuming process.
+
+---
+
+## Methodology & System Architecture
+
+```text
+[Host OS via psutil]
+        │
+        ▼
+[Rolling Snapshot Buffer]  ──▶ cpu_pct, ram_pct, disk_write_kb, net_sent_kb, proc_count
+        │
+        ▼
+[StandardScaler]           ──▶ Zero-mean, unit-variance normalization
+        │
+        ▼
+[IsolationForest]          ──▶ Anomaly label (-1 / 1) + decision_function score
+        │
+        ▼
+[Attribution & UI]         ──▶ Max |z| root_cause + top process + Streamlit dashboard
