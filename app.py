@@ -10,6 +10,7 @@ deviations via standardized feature magnitudes, and renders a Streamlit UI.
 from __future__ import annotations
 
 import os
+import sys
 import time
 from typing import Any
 
@@ -34,21 +35,36 @@ RETRAIN_STEP: int = 10
 
 def detect_runtime_environment() -> tuple[str, bool]:
     """Return runtime scope label and whether metrics come from a cloud/container."""
-    has_container_marker = os.path.exists("/.dockerenv") or os.path.exists(
-        "/run/.containerenv"
+    has_container_marker = (
+        os.path.exists("/.dockerenv")
+        or os.path.exists("/run/.containerenv")
+        or os.path.exists("/mount/src")
     )
+    has_linux_cgroup = False
+    if sys.platform.startswith("linux") and os.path.exists("/proc/1/cgroup"):
+        try:
+            with open("/proc/1/cgroup", "r", encoding="utf-8", errors="ignore") as f:
+                cgroup_text = f.read()
+            has_linux_cgroup = any(
+                token in cgroup_text
+                for token in ("docker", "kubepods", "containerd", "lxc")
+            )
+        except OSError:
+            has_linux_cgroup = False
+
     has_cloud_env = any(
         bool(os.environ.get(var))
         for var in (
             "STREAMLIT_SHARING_MODE",
             "STREAMLIT_SERVER_HEADLESS",
+            "HOSTNAME",
             "DYNO",
             "KUBERNETES_SERVICE_HOST",
             "RENDER",
             "RAILWAY_ENVIRONMENT",
         )
     )
-    if has_container_marker or has_cloud_env:
+    if has_container_marker or has_linux_cgroup or has_cloud_env:
         return "Cloud / Container Scope (container OS metrics)", True
     return "Local Host Scope (host machine OS metrics)", False
 
