@@ -1,4 +1,5 @@
-psutil
-scikit-learn
-pandas
-streamlit
+psutil>=6.0.0
+numpy>=1.26.0
+pandas>=2.2.0
+scikit-learn>=1.5.0
+streamlit>=1.38.0
